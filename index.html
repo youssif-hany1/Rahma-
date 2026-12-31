@@ -805,9 +805,16 @@
   var cdM = document.getElementById('cdM');
   var cdS = document.getElementById('cdS');
   var cdSecUnit = document.getElementById('cdSecUnit');
-  /* 1 Jan 2027, 00:00:00 Africa/Cairo (UTC+2) — exact to the second */
+  /* 1 Jan 2027, 00:00:00 Africa/Cairo (UTC+2) — exact to the second.
+     Time comes from the internet (server Date header / public time APIs),
+     NOT the phone clock, so advancing the phone clock cannot open it early.
+     After syncing, elapsed time is measured with performance.now()
+     (monotonic), so changing the clock afterwards has no effect either. */
   var target = new Date('2027-01-01T00:00:00+02:00').getTime();
   var cdDone = false, lastSec = -1;
+  var serverBase = null;    /* trusted: serverEpochMs - performance.now() */
+  var fallbackBase = null;  /* untrusted device clock, display only */
+  var syncing = false, ticking = false, finalSyncDone = false;
 
   function pad(n){ return (n < 10 ? '0' : '') + n; }
   function setCd(h, m, s){
@@ -831,9 +838,136 @@
     setTimeout(function(){ burstHearts(window.innerWidth/2, window.innerHeight/3, 18); }, 700);
     setTimeout(function(){ cd.classList.add('gone'); }, 3400);
   }
+
+  function nowMs(){
+    if(serverBase !== null) return serverBase + performance.now();
+    if(fallbackBase !== null) return fallbackBase + performance.now();
+    return null;
+  }
+
+  function fetchTimeout(url, opts, ms){
+    opts = opts || {};
+    if(window.AbortController){
+      var ctrl = new AbortController();
+      opts.signal = ctrl.signal;
+      setTimeout(function(){ try{ ctrl.abort(); }catch(e){} }, ms);
+    }
+    return fetch(url, opts);
+  }
+
+  /* Each source resolves to a "base" (serverEpochMs - performance.now())
+     or null. Whole-second sources get +500ms (their value is floored),
+     plus half the round-trip time. */
+  function sourceBase(promise, t0){
+    return promise.then(function(serverMs){
+      if(!serverMs || !isFinite(serverMs)) return null;
+      var rtt = performance.now() - t0;
+      return (serverMs + rtt / 2) - performance.now();
+    }).catch(function(){ return null; });
+  }
+  function timeSources(){
+    var list = [];
+    /* 1) Same-origin server Date header (GitHub Pages) — no CORS issue */
+    try{
+      var u = window.location.href.split('#')[0];
+      u += (u.indexOf('?') >= 0 ? '&' : '?') + '_time=' + Math.random();
+      list.push(sourceBase(fetchTimeout(u, {method:'HEAD', cache:'no-store'}, 4000)
+        .then(function(r){
+          var d = r.headers.get('date');
+          return d ? new Date(d).getTime() + 500 : null;
+        }), performance.now()));
+    }catch(e){}
+    /* 2) Cloudflare trace (CORS-open, epoch seconds) */
+    list.push(sourceBase(fetchTimeout('https://www.cloudflare.com/cdn-cgi/trace',
+        {cache:'no-store'}, 4000)
+      .then(function(r){ return r.text(); })
+      .then(function(t){
+        var m = t.match(/ts=([0-9.]+)/);
+        return m ? parseFloat(m[1]) * 1000 + 500 : null;
+      }), performance.now()));
+    /* 3) timeapi.io (precise ms, Cairo local time = UTC+2) */
+    list.push(sourceBase(fetchTimeout(
+        'https://timeapi.io/api/Time/current/zone?timeZone=Africa%2FCairo',
+        {cache:'no-store'}, 4000)
+      .then(function(r){ return r.json(); })
+      .then(function(j){
+        return j && j.dateTime ? new Date(j.dateTime + '+02:00').getTime() : null;
+      }), performance.now()));
+    /* 4) worldtimeapi (unixtime) */
+    list.push(sourceBase(fetchTimeout(
+        'https://worldtimeapi.org/api/timezone/Africa/Cairo',
+        {cache:'no-store'}, 4000)
+      .then(function(r){ return r.json(); })
+      .then(function(j){
+        return j && j.unixtime ? j.unixtime * 1000 + 500 : null;
+      }), performance.now()));
+    return list;
+  }
+
+  function syncTime(){
+    if(syncing || cdDone) return;
+    syncing = true;
+    var bases = [], settled = 0, finished = false;
+    var sources = timeSources();
+    function done(){
+      if(finished) return;
+      finished = true;
+      syncing = false;
+      if(cdDone) return;
+      if(bases.length){
+        bases.sort(function(a, b){ return a - b; });
+        var mid = Math.floor(bases.length / 2);
+        serverBase = bases.length % 2
+          ? bases[mid]
+          : (bases[mid - 1] + bases[mid]) / 2;
+        startTicking();
+        /* keep re-syncing so the final seconds stay exact */
+        setTimeout(syncTime, 60000);
+      }else{
+        /* no internet time yet — retry; never open on the phone clock */
+        setTimeout(syncTime, 5000);
+      }
+    }
+    sources.forEach(function(p){
+      p.then(function(b){
+        settled++;
+        if(b !== null) bases.push(b);
+        if(bases.length >= 2 || settled >= sources.length) done();
+      });
+    });
+    setTimeout(done, 4500);
+  }
+
+  function startTicking(){
+    if(ticking || cdDone) return;
+    var now = nowMs();
+    if(now === null) return;
+    if(serverBase !== null && now >= target + 10 * 60 * 1000){
+      /* opened well after midnight — straight to the password */
+      finishCountdown(false);
+      return;
+    }
+    ticking = true;
+    tickCountdown();
+  }
+
   function tickCountdown(){
-    var diff = target - Date.now();
-    if(diff <= 0){ finishCountdown(true); return; }
+    if(cdDone) return;
+    var now = nowMs();
+    if(now === null){ setTimeout(tickCountdown, 500); return; }
+    var diff = target - now;
+    if(diff <= 0){
+      if(serverBase !== null){ finishCountdown(true); return; }
+      /* device clock says midnight but internet time has not confirmed
+         it yet — hold at 1 second and keep trying to sync */
+      setCd(0, 0, 1);
+      setTimeout(tickCountdown, 1000);
+      return;
+    }
+    if(serverBase !== null && diff < 90000 && !finalSyncDone){
+      finalSyncDone = true;
+      syncTime(); /* one last sync so 00 lands exactly on 12:00:00 */
+    }
     var total = Math.ceil(diff / 1000);
     var h = Math.floor(total / 3600);
     var m = Math.floor((total % 3600) / 60);
@@ -847,16 +981,21 @@
         cdSecUnit.classList.add('tick');
       }
     }
-    /* wake up right after the next whole second so 00 lands on 12:00:00 exactly */
+    /* wake up right after the next whole second */
     var wait = diff % 1000;
     setTimeout(tickCountdown, (wait === 0 ? 1000 : wait) + 15);
   }
-  if(Date.now() >= target + 10 * 60 * 1000){
-    /* opened well after midnight — straight to the password */
-    finishCountdown(false);
-  } else {
-    tickCountdown();
-  }
+
+  /* Start with internet time. Only if every source keeps failing for
+     12s do we show a device-clock countdown as a fallback display —
+     it can never open the site by itself; opening needs server time. */
+  syncTime();
+  setTimeout(function(){
+    if(serverBase === null && !cdDone){
+      fallbackBase = Date.now() - performance.now();
+      startTicking();
+    }
+  }, 12000);
 
   /* ---------- heart burst ---------- */
   function burstHearts(x, y, count){
